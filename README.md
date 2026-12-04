@@ -1,0 +1,69 @@
+# Mono-Dual-TabM-Mini (Cardio Benchmark)
+
+Kiến trúc **`DualStreamMonotonicTabM`** (dựa trên TabM-mini) đảm bảo **tính đơn điệu cứng (0.00% vi phạm)** cho các biến lâm sàng chỉ định, đồng thời giữ biểu diễn phi tuyến cho biến tự do và đa dạng ensemble (`k` thành viên).
+
+Báo cáo đầy đủ (kiến trúc, giới thiệu dataset, bảng số liệu): **[`report/monotonic_tabm_report.pdf`](report/monotonic_tabm_report.pdf)**
+
+---
+
+## Cấu trúc thư mục
+
+```text
+.
+├── monotonic_tabm.py            # Kiến trúc TabMMini & DualStreamMonotonicTabM
+├── run_baselines_benchmark.py   # Benchmark chính: 3 dataset × 4 mô hình lõi (64/16/20 + early stopping)
+├── run_medical_benchmark.py     # Loaders, split 64/16/20, preprocessing không rò rỉ, train & eval
+├── verify_and_benchmark.py      # Kiểm chứng hồi quy synthetic & OOD
+├── tests/test_monotonic_tabm.py # Unit tests (shape, gradient, 0% vi phạm đơn điệu, split & early stopping)
+├── data/                        # 3 dataset tim mạch (cleveland.data, framingham.csv, cardio.arff)
+├── report/
+│   └── monotonic_tabm_report.pdf # Báo cáo tinh gọn (2 trang A4)
+├── LABNOTE.md                   # Sổ tay ghi nhận thực nghiệm
+└── requirements.txt
+```
+
+---
+
+## Cài đặt nhanh
+
+```bash
+python3 -m venv .venv
+source .venv/bin/activate
+pip install -r requirements.txt
+```
+
+---
+
+## Chạy thực nghiệm
+
+```bash
+# 1. Chạy unit tests (kiểm tra 0% vi phạm đơn điệu & pipeline 64/16/20)
+python -m unittest discover -s tests -v
+
+# 2. Chạy smoke test nhanh (~10 giây, 1 seed trên cả 3 dataset)
+python run_baselines_benchmark.py --smoke
+
+# 3. Chạy full benchmark (3 dataset × 4 mô hình, max_epochs=200, patience=15)
+python run_baselines_benchmark.py
+```
+
+---
+
+## Tóm tắt kết quả thực nghiệm (64/16/20 + Early Stopping)
+
+So sánh 4 mô hình lõi: `TabM-mini (gốc)` (tự do), `CMNN (Mono-MLP)`, `XGBoost (Mono)`, và **`Monotonic-TabM (v2 Dual)`**:
+
+| Dataset | Model | ROC-AUC ↑ | PR-AUC ↑ | Brier ↓ | Pair% | Grad% |
+| :--- | :--- | :---: | :---: | :---: | ---: | ---: |
+| **Cleveland** (N=303, 5-seed) | TabM-mini (gốc) | `0.9134±0.0200` | `0.9145±0.0255` | `0.1153±0.0161` | 10.69% | 10.42% |
+| | CMNN (Mono-MLP) | `0.9021±0.0292` | `0.9008±0.0335` | `0.1314±0.0185` | 0.00% | 0.00% |
+| | XGBoost (Mono) | `0.9134±0.0205` | `0.9145±0.0240` | `0.1192±0.0120` | 0.00% | n/a |
+| | **Monotonic-TabM (v2 Dual)** | `0.9120±0.0169` | `0.9081±0.0325` | `0.1208±0.0114` | **0.00%** | **0.00%** |
+| **Framingham** (N=4,240, 5-seed) | TabM-mini (gốc) | `0.7283±0.0181` | `0.3408±0.0364` | `0.1164±0.0024` | 6.98% | 9.07% |
+| | CMNN (Mono-MLP) | `0.7279±0.0190` | `0.3403±0.0341` | `0.1162±0.0035` | 0.00% | 0.00% |
+| | XGBoost (Mono) | `0.7217±0.0178` | `0.3350±0.0336` | `0.1167±0.0024` | 0.00% | n/a |
+| | **Monotonic-TabM (v2 Dual)** | **`0.7306±0.0210`** | **`0.3510±0.0406`** | **`0.1157±0.0028`** | **0.00%** | **0.00%** |
+| **Cardio 70K** (N=68,678, 3-seed) | TabM-mini (gốc) | `0.8050±0.0009` | `0.7860±0.0011` | `0.1786±0.0004` | 29.16% | 27.51% |
+| | CMNN (Mono-MLP) | `0.8026±0.0012` | `0.7808±0.0022` | `0.1796±0.0005` | 0.00% | 0.00% |
+| | XGBoost (Mono) | `0.8031±0.0006` | `0.7812±0.0016` | `0.1794±0.0004` | 0.00% | n/a |
+| | **Monotonic-TabM (v2 Dual)** | **`0.8033±0.0013`** | **`0.7826±0.0004`** | **`0.1793±0.0005`** | **0.00%** | **0.00%** |
