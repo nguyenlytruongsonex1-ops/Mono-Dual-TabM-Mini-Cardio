@@ -1,14 +1,4 @@
-"""Verification & 5-seed benchmark script for Monotonic-TabM (v1 & v2).
-
-Evaluates:
-  1. In-distribution Test RMSE
-  2. Out-of-Distribution (OOD) Extrapolation RMSE
-  3. Monotonicity Violation Rate (%) via:
-       - Pairwise perturbation test (10,000 random samples per monotone feature)
-       - Exact autograd partial-derivative sign check
-  4. Ensemble Diversity (mean std across the k=32 ensemble member predictions)
-  5. Parameter count
-"""
+"""Verification & 5-seed benchmark script for Monotonic-TabM (v2 Dual-Stream)."""
 
 from __future__ import annotations
 
@@ -17,12 +7,7 @@ import torch
 import torch.nn as nn
 from torch.utils.data import DataLoader, TensorDataset
 
-from monotonic_tabm import (
-    DualStreamMonotonicTabM,
-    MonotonicTabMMini,
-    NaiveMonotonicTabMMini,
-    TabMMini,
-)
+from monotonic_tabm import DualStreamMonotonicTabM, TabMMini
 
 
 def true_risk_function(x: torch.Tensor) -> torch.Tensor:
@@ -142,8 +127,6 @@ def main():
     seeds = [42, 43, 44, 45, 46]
     names = [
         "TabM-mini (gốc)",
-        "Naive Mono-TabM",
-        "Monotonic-TabM (v1)",
         "Monotonic-TabM (v2 Dual)",
     ]
     results = {name: [] for name in names}
@@ -152,10 +135,6 @@ def main():
         (x_train, y_train), (x_test, y_test), (x_ood, y_ood) = make_dataset(seed=seed)
         builders = {
             "TabM-mini (gốc)": lambda: TabMMini(d_in=5, k=32, d_block=64, n_blocks=2),
-            "Naive Mono-TabM": lambda: NaiveMonotonicTabMMini(mono_signs=mono_signs, k=32, d_block=64, n_blocks=2),
-            "Monotonic-TabM (v1)": lambda: MonotonicTabMMini(
-                mono_signs=mono_signs, x_train_ref=x_train, n_bins=8, k=32, d_block=64, n_blocks=2
-            ),
             "Monotonic-TabM (v2 Dual)": lambda: DualStreamMonotonicTabM(
                 mono_signs=mono_signs, x_train_ref=x_train, n_bins=8, k=32, d_mono=40, d_free=24, n_blocks=2
             ),

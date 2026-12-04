@@ -12,6 +12,7 @@ Compares:
 
 from __future__ import annotations
 
+import argparse
 import os
 from typing import Sequence, Tuple
 
@@ -32,8 +33,8 @@ from run_medical_benchmark import (
     evaluate_classifier,
     load_cardio,
     load_framingham,
-    preprocess_split,
-    stratified_split,
+    preprocess_split_3way,
+    stratified_train_val_test_split,
     train_classifier,
 )
 
@@ -113,23 +114,28 @@ class ConstrainedMonotonicMLP(nn.Module):
 def evaluate_xgboost(
     X_tr: np.ndarray,
     y_tr: np.ndarray,
+    X_val: np.ndarray,
+    y_val: np.ndarray,
     X_te: np.ndarray,
     y_te: np.ndarray,
     mono_signs: list[int],
     seed: int,
+    n_estimators: int = 500,
+    early_stopping_rounds: int = 20,
 ) -> dict[str, float]:
     clf = XGBClassifier(
-        n_estimators=200,
+        n_estimators=n_estimators,
         max_depth=4,
         learning_rate=0.05,
         subsample=0.8,
         colsample_bytree=0.8,
         monotone_constraints=tuple(mono_signs),
         eval_metric="logloss",
+        early_stopping_rounds=early_stopping_rounds,
         random_state=seed,
         n_jobs=4,
     )
-    clf.fit(X_tr, y_tr)
+    clf.fit(X_tr, y_tr, eval_set=[(X_val, y_val)], verbose=False)
     probs = clf.predict_proba(X_te)[:, 1]
     roc_auc = float(roc_auc_score(y_te, probs))
     pr_auc = float(average_precision_score(y_te, probs))
@@ -164,6 +170,7 @@ def evaluate_xgboost(
         "pair_viol_pct": pair_viol_pct,
         "grad_viol_pct": float("nan"),
         "diversity": float("nan"),
+        "stopped_epoch": float(clf.best_iteration + 1),
     }
 
 
@@ -173,10 +180,13 @@ def run_dataset_benchmark(
     y: np.ndarray,
     mono_signs: list[int],
     seeds: list[int],
-    epochs: int,
-    batch_size: int,
+    max_epochs: int = 200,
+    patience: int = 15,
+    batch_size: int = 128,
     v2_kwargs: dict | None = None,
     v2_weight_decay: float = 1e-4,
+    xgb_n_estimators: int = 500,
+    xgb_early_stopping: int = 20,
 ) -> None:
     v2_cfg = dict(n_bins=8, k=32, d_mono=40, d_free=24, n_blocks=2, dropout=0.1)
     if v2_kwargs:
@@ -185,19 +195,34 @@ def run_dataset_benchmark(
     n_mono = sum(1 for s in mono_signs if s != 0)
     print(
         f"\n=== {title} | N={len(y):,}, Features={X.shape[1]} "
-        f"(Mono={n_mono}, Free={X.shape[1]-n_mono}), Pos={pos_rate:.1f}% ==="
+        f"(Mono={n_mono}, Free={X.shape[1]-n_mono}), Pos={pos_rate:.1f}% | "
+        f"Split=64/16/20, max_epochs={max_epochs}, patience={patience} ==="
     )
     names = ["TabM-mini (gốc)", "CMNN (Mono-MLP)", "XGBoost (Mono)", "Monotonic-TabM (v2 Dual)"]
     results = {name: [] for name in names}
 
     for seed in seeds:
-        X_tr_np, y_tr_np, X_te_np, y_te_np = stratified_split(X, y, test_ratio=0.2, seed=seed)
-        X_tr, X_te = preprocess_split(X_tr_np, X_te_np)
+        X_tr_np, y_tr_np, X_val_np, y_val_np, X_te_np, y_te_np = stratified_train_val_test_split(
+            X, y, test_ratio=0.2, val_ratio_of_train=0.2, seed=seed
+        )
+        X_tr, X_val, X_te = preprocess_split_3way(X_tr_np, X_val_np, X_te_np)
         y_tr = torch.tensor(y_tr_np, dtype=torch.float32)
+        y_val = torch.tensor(y_val_np, dtype=torch.float32)
 
-        # XGBoost on standardized/imputed numpy arrays
+        # XGBoost on standardized/imputed numpy arrays with early stopping on val
         results["XGBoost (Mono)"].append(
-            evaluate_xgboost(X_tr.numpy(), y_tr_np, X_te.numpy(), y_te_np, mono_signs, seed)
+            evaluate_xgboost(
+                X_tr.numpy(),
+                y_tr_np,
+                X_val.numpy(),
+                y_val_np,
+                X_te.numpy(),
+                y_te_np,
+                mono_signs,
+                seed,
+                n_estimators=xgb_n_estimators,
+                early_stopping_rounds=xgb_early_stopping,
+            )
         )
 
         nn_builders = {
@@ -211,12 +236,23 @@ def run_dataset_benchmark(
             torch.manual_seed(seed)
             model = builder()
             wd = v2_weight_decay if name == "Monotonic-TabM (v2 Dual)" else 1e-4
-            train_classifier(model, X_tr, y_tr, epochs=epochs, batch_size=batch_size, weight_decay=wd)
+            train_info = train_classifier(
+                model,
+                X_tr,
+                y_tr,
+                epochs=max_epochs,
+                batch_size=batch_size,
+                weight_decay=wd,
+                x_val=X_val,
+                y_val=y_val,
+                patience=patience,
+            )
             m = evaluate_classifier(model, X_te, y_te_np, mono_signs)
+            m["stopped_epoch"] = train_info["stopped_epoch"]
             results[name].append(m)
 
     header = (
-        f"{'Model':<25} | {'Params':>6} | {'ROC-AUC':>13} | {'PR-AUC':>13} | "
+        f"{'Model':<25} | {'Params':>6} | {'StopEp':>6} | {'ROC-AUC':>13} | {'PR-AUC':>13} | "
         f"{'Brier':>13} | {'Pair%':>6} | {'Grad%':>6} | {'Div':>6}"
     )
     print(header)
@@ -224,6 +260,7 @@ def run_dataset_benchmark(
     for name in names:
         rows = results[name]
         p_str = " trees" if rows[0]["params"] == 0 else f"{rows[0]['params']:>6d}"
+        ep_m = np.mean([r["stopped_epoch"] for r in rows])
         auc_m, auc_s = np.mean([r["roc_auc"] for r in rows]), np.std([r["roc_auc"] for r in rows])
         pr_m, pr_s = np.mean([r["pr_auc"] for r in rows]), np.std([r["pr_auc"] for r in rows])
         br_m, br_s = np.mean([r["brier"] for r in rows]), np.std([r["brier"] for r in rows])
@@ -233,30 +270,65 @@ def run_dataset_benchmark(
         gv_str = "   n/a" if np.isnan(gv) else f"{np.mean([r['grad_viol_pct'] for r in rows]):>5.2f}%"
         dv_str = "   n/a" if np.isnan(dv) else f"{np.mean([r['diversity'] for r in rows]):>6.4f}"
         print(
-            f"{name:<25} | {p_str} | {auc_m:>6.4f}±{auc_s:<6.4f} | {pr_m:>6.4f}±{pr_s:<6.4f} | "
+            f"{name:<25} | {p_str} | {ep_m:>6.1f} | {auc_m:>6.4f}±{auc_s:<6.4f} | {pr_m:>6.4f}±{pr_s:<6.4f} | "
             f"{br_m:>6.4f}±{br_s:<6.4f} | {pv:>5.2f}% | {gv_str} | {dv_str}"
         )
 
 
 def main() -> None:
+    parser = argparse.ArgumentParser(description="3-dataset medical benchmark for Monotonic-TabM v2.")
+    parser.add_argument("--smoke", action="store_true", help="Run fast 1-seed smoke test across all 3 datasets.")
+    args = parser.parse_args()
+
+    max_epochs = 5 if args.smoke else 200
+    patience = 3 if args.smoke else 15
+    xgb_n_estimators = 20 if args.smoke else 500
+    xgb_early_stopping = 5 if args.smoke else 20
+    seeds_5 = [42] if args.smoke else [42, 43, 44, 45, 46]
+    seeds_3 = [42] if args.smoke else [42, 43, 44]
+
     X_cl, y_cl, _, signs_cl = load_cleveland()
     run_dataset_benchmark(
-        "UCI Heart Disease Cleveland (5-seed)",
-        X_cl, y_cl, signs_cl, seeds=[42, 43, 44, 45, 46], epochs=100, batch_size=32,
+        "UCI Heart Disease Cleveland (5-seed)" if not args.smoke else "UCI Heart Disease Cleveland (smoke)",
+        X_cl,
+        y_cl,
+        signs_cl,
+        seeds=seeds_5,
+        max_epochs=max_epochs,
+        patience=patience,
+        batch_size=32,
         v2_kwargs=dict(n_bins=3, k=16, d_mono=16, d_free=16, n_blocks=2, dropout=0.2),
         v2_weight_decay=1e-3,
+        xgb_n_estimators=xgb_n_estimators,
+        xgb_early_stopping=xgb_early_stopping,
     )
 
     X_f, y_f, _, signs_f = load_framingham()
     run_dataset_benchmark(
-        "Framingham Heart Study (5-seed)",
-        X_f, y_f, signs_f, seeds=[42, 43, 44, 45, 46], epochs=60, batch_size=128,
+        "Framingham Heart Study (5-seed)" if not args.smoke else "Framingham Heart Study (smoke)",
+        X_f,
+        y_f,
+        signs_f,
+        seeds=seeds_5,
+        max_epochs=max_epochs,
+        patience=patience,
+        batch_size=128,
+        xgb_n_estimators=xgb_n_estimators,
+        xgb_early_stopping=xgb_early_stopping,
     )
 
     X_c, y_c, _, signs_c = load_cardio()
     run_dataset_benchmark(
-        "Cardiovascular Disease 70K (3-seed)",
-        X_c, y_c, signs_c, seeds=[42, 43, 44], epochs=25, batch_size=512,
+        "Cardiovascular Disease 70K (3-seed)" if not args.smoke else "Cardiovascular Disease 70K (smoke)",
+        X_c,
+        y_c,
+        signs_c,
+        seeds=seeds_3,
+        max_epochs=max_epochs,
+        patience=patience,
+        batch_size=512,
+        xgb_n_estimators=xgb_n_estimators,
+        xgb_early_stopping=xgb_early_stopping,
     )
 
 

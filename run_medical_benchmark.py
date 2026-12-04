@@ -1,10 +1,9 @@
-"""Real-world Medical Domain Benchmark for Monotonic-TabM v2:
+"""Real-world Medical Domain Benchmark helpers for Monotonic-TabM v2:
   Dataset 1: Framingham Heart Study (10-year CHD risk, 4,240 patients, 15 features)
   Dataset 2: Cardiovascular Disease (70K screening records, 11 features)
 
 Compares:
   - TabM-mini (unconstrained baseline)
-  - Naive Mono-TabM (softplus + ReLU + uniform positive init)
   - Monotonic-TabM v2 (Dual-Stream + BoundedMonotonePLE + Log-Normal init + MixedActivation)
 
 Metrics:
@@ -13,6 +12,7 @@ Metrics:
 
 from __future__ import annotations
 
+import copy
 import csv
 import os
 from typing import Tuple
@@ -20,13 +20,10 @@ from typing import Tuple
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from torch.utils.data import DataLoader, TensorDataset
 
-from monotonic_tabm import (
-    DualStreamMonotonicTabM,
-    NaiveMonotonicTabMMini,
-    TabMMini,
-)
+from monotonic_tabm import DualStreamMonotonicTabM, TabMMini
 
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 
@@ -83,6 +80,21 @@ def stratified_split(
     return X[train_idx], y[train_idx], X[test_idx], y[test_idx]
 
 
+def stratified_train_val_test_split(
+    X: np.ndarray,
+    y: np.ndarray,
+    test_ratio: float = 0.2,
+    val_ratio_of_train: float = 0.2,
+    seed: int = 42,
+) -> Tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray, np.ndarray]:
+    """64/16/20 stratified split by applying 80/20 twice, keeping test identical to stratified_split."""
+    X_tr_full, y_tr_full, X_te, y_te = stratified_split(X, y, test_ratio=test_ratio, seed=seed)
+    X_tr, y_tr, X_val, y_val = stratified_split(
+        X_tr_full, y_tr_full, test_ratio=val_ratio_of_train, seed=seed + 1000
+    )
+    return X_tr, y_tr, X_val, y_val, X_te, y_te
+
+
 def preprocess_split(
     X_train: np.ndarray, X_test: np.ndarray
 ) -> Tuple[torch.Tensor, torch.Tensor]:
@@ -97,6 +109,27 @@ def preprocess_split(
     X_tr = (X_tr - mean) / std
     X_te = (X_te - mean) / std
     return torch.tensor(X_tr, dtype=torch.float32), torch.tensor(X_te, dtype=torch.float32)
+
+
+def preprocess_split_3way(
+    X_train: np.ndarray, X_val: np.ndarray, X_test: np.ndarray
+) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Fit median imputation and z-score scaling ONLY on X_train; transform val and test."""
+    medians = np.nanmedian(X_train, axis=0)
+    X_tr = np.where(np.isnan(X_train), medians, X_train)
+    X_va = np.where(np.isnan(X_val), medians, X_val)
+    X_te = np.where(np.isnan(X_test), medians, X_test)
+    mean = X_tr.mean(axis=0)
+    std = X_tr.std(axis=0)
+    std = np.where(std < 1e-6, 1.0, std)
+    X_tr = (X_tr - mean) / std
+    X_va = (X_va - mean) / std
+    X_te = (X_te - mean) / std
+    return (
+        torch.tensor(X_tr, dtype=torch.float32),
+        torch.tensor(X_va, dtype=torch.float32),
+        torch.tensor(X_te, dtype=torch.float32),
+    )
 
 
 # --------------------------- Dataset Loaders ---------------------------
@@ -200,12 +233,22 @@ def train_classifier(
     batch_size: int,
     lr: float = 2e-3,
     weight_decay: float = 1e-4,
-) -> None:
+    x_val: torch.Tensor | None = None,
+    y_val: torch.Tensor | None = None,
+    patience: int = 15,
+) -> dict[str, float]:
     opt = torch.optim.AdamW(model.parameters(), lr=lr, weight_decay=weight_decay)
     criterion = nn.BCEWithLogitsLoss()
     loader = DataLoader(TensorDataset(x_train, y_train), batch_size=batch_size, shuffle=True)
-    model.train()
-    for _ in range(epochs):
+
+    use_val = x_val is not None and y_val is not None
+    best_val_loss = float("inf")
+    best_state: dict[str, torch.Tensor] | None = None
+    no_improve = 0
+    stopped_epoch = epochs
+
+    for epoch in range(1, epochs + 1):
+        model.train()
         for xb, yb in loader:
             opt.zero_grad()
             logits = model(xb)  # (B, k)
@@ -213,6 +256,27 @@ def train_classifier(
             loss = criterion(logits, targets)
             loss.backward()
             opt.step()
+
+        if use_val:
+            model.eval()
+            with torch.no_grad():
+                val_logits = model(x_val)
+                val_probs = torch.sigmoid(val_logits).mean(dim=1).clamp(1e-6, 1.0 - 1e-6)
+                val_loss = F.binary_cross_entropy(val_probs, y_val).item()
+            if val_loss < best_val_loss - 1e-6:
+                best_val_loss = val_loss
+                best_state = copy.deepcopy(model.state_dict())
+                no_improve = 0
+            else:
+                no_improve += 1
+                if no_improve >= patience:
+                    stopped_epoch = epoch
+                    break
+
+    if best_state is not None:
+        model.load_state_dict(best_state)
+
+    return {"stopped_epoch": float(stopped_epoch), "best_val_loss": float(best_val_loss)}
 
 
 @torch.no_grad()
@@ -227,7 +291,7 @@ def evaluate_classifier(
     logits = model(x_test)  # (N, k)
     probs_k = torch.sigmoid(logits)
     probs = probs_k.mean(dim=1).numpy()
-    diversity = probs_k.std(dim=1).mean().item()
+    diversity = probs_k.std(dim=1).mean().item() if probs_k.shape[1] > 1 else float("nan")
 
     roc_auc = roc_auc_score_np(y_test_np, probs)
     pr_auc = pr_auc_score_np(y_test_np, probs)
@@ -297,7 +361,7 @@ def run_benchmark(
     pos_rate = 100.0 * y.mean()
     n_mono = sum(1 for s in mono_signs if s != 0)
     print(f"\n=== {title} | N={len(y):,}, Features={X.shape[1]} (Mono={n_mono}, Free={X.shape[1]-n_mono}), Pos={pos_rate:.1f}% ===")
-    names = ["TabM-mini (gốc)", "Naive Mono-TabM", "Monotonic-TabM (v2 Dual)"]
+    names = ["TabM-mini (gốc)", "Monotonic-TabM (v2 Dual)"]
     results = {name: [] for name in names}
 
     for seed in seeds:
@@ -307,7 +371,6 @@ def run_benchmark(
 
         builders = {
             "TabM-mini (gốc)": lambda: TabMMini(d_in=X.shape[1], k=32, d_block=64, n_blocks=2),
-            "Naive Mono-TabM": lambda: NaiveMonotonicTabMMini(mono_signs=mono_signs, k=32, d_block=64, n_blocks=2),
             "Monotonic-TabM (v2 Dual)": lambda: DualStreamMonotonicTabM(
                 mono_signs=mono_signs, x_train_ref=X_tr, n_bins=8, k=32, d_mono=40, d_free=24, n_blocks=2
             ),

@@ -1,11 +1,8 @@
-"""Prototype implementation of Monotonic-TabM (v1 & v2 Dual-Stream, built on TabM-mini).
+"""Monotonic-TabM (v2 Dual-Stream, built on TabM-mini).
 
-Compares four lightweight tabular architectures:
+Provides two core tabular neural architectures:
 1. TabMMini: Standard TabM-mini (unconstrained).
-2. NaiveMonotonicTabMMini: Hard monotonicity via softplus weights + ReLU + uniform positive init.
-3. MonotonicTabMMini (v1): MonotonePLE + Split Positive/Free ScaleEnsemble
-   with Log-Normal diversity init + MixedMonotoneActivation + Partial-Monotone MLP.
-4. DualStreamMonotonicTabM (v2): Dual-stream h_mono / h_free with one-way h_free -> h_mono
+2. DualStreamMonotonicTabM (v2): Dual-stream h_mono / h_free with one-way h_free -> h_mono
    conditioning + BoundedMonotonePLE (clipped bins + linear residual) + Dual LinearEnsemble head.
 """
 
@@ -23,38 +20,6 @@ def inv_softplus(y: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
     """Numerically stable inverse of softplus: log(exp(y) - 1)."""
     y = y.clamp(min=eps)
     return y + torch.log(-torch.expm1(-y))
-
-
-class MonotonePLE(nn.Module):
-    """Piecewise-Linear Embeddings that strictly preserve non-decreasing monotonicity."""
-
-    def __init__(self, bin_edges: torch.Tensor):
-        super().__init__()
-        widths = (bin_edges[:, 1:] - bin_edges[:, :-1]).clamp(min=1e-6)
-        self.register_buffer("left_edges", bin_edges[:, :-1])
-        self.register_buffer("widths", widths)
-        self.n_features, self.n_bins = widths.shape
-
-    @staticmethod
-    def from_data(x: torch.Tensor, n_bins: int = 8) -> "MonotonePLE":
-        quantiles = torch.linspace(0.0, 1.0, n_bins + 1, device=x.device, dtype=x.dtype)
-        edges = torch.quantile(x, quantiles, dim=0).T
-        for j in range(1, edges.shape[1]):
-            edges[:, j] = torch.maximum(edges[:, j], edges[:, j - 1] + 1e-4)
-        return MonotonePLE(edges)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        z = (x.unsqueeze(-1) - self.left_edges) / self.widths
-        if self.n_bins == 1:
-            return z.reshape(x.shape[0], -1)
-        first = z[:, :, :1].clamp(max=1.0)
-        last = z[:, :, -1:].clamp(min=0.0)
-        if self.n_bins == 2:
-            out = torch.cat([first, last], dim=-1)
-        else:
-            mid = z[:, :, 1:-1].clamp(0.0, 1.0)
-            out = torch.cat([first, mid, last], dim=-1)
-        return out.reshape(x.shape[0], -1)
 
 
 class BoundedMonotonePLE(nn.Module):
@@ -181,131 +146,6 @@ class TabMMini(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         h = x.unsqueeze(1) * self.r.unsqueeze(0)
-        h = self.backbone(h)
-        return self.head(h).squeeze(-1)
-
-
-class NaiveMonotonicTabMMini(nn.Module):
-    """Naive hard-monotonic TabM-mini (softplus weights + ReLU + constant positive r_k init)."""
-
-    def __init__(
-        self,
-        mono_signs: Sequence[int],
-        k: int = 32,
-        d_block: int = 64,
-        n_blocks: int = 2,
-        dropout: float = 0.1,
-    ):
-        super().__init__()
-        self.k = k
-        mono_idx = [i for i, s in enumerate(mono_signs) if s != 0]
-        free_idx = [i for i, s in enumerate(mono_signs) if s == 0]
-        flip = [float(mono_signs[i]) for i in mono_idx]
-
-        self.register_buffer("mono_idx", torch.tensor(mono_idx, dtype=torch.long))
-        self.register_buffer("free_idx", torch.tensor(free_idx, dtype=torch.long))
-        self.register_buffer("mono_flip", torch.tensor(flip, dtype=torch.float32))
-
-        n_mono = len(mono_idx)
-        n_free = len(free_idx)
-        d_in = n_mono + n_free
-
-        self.r_mono_raw = nn.Parameter(inv_softplus(torch.ones(k, n_mono)))
-        self.r_free = (
-            nn.Parameter(torch.randint(0, 2, (k, n_free)).float() * 2.0 - 1.0)
-            if n_free > 0
-            else None
-        )
-
-        layers: list[nn.Module] = []
-        layers.extend([PartialMonotoneLinear(d_in, d_block, n_mono_in=n_mono), nn.ReLU(), nn.Dropout(dropout)])
-        for _ in range(n_blocks - 1):
-            layers.extend([PartialMonotoneLinear(d_block, d_block, n_mono_in=d_block), nn.ReLU(), nn.Dropout(dropout)])
-        self.backbone = nn.Sequential(*layers)
-        self.head = LinearEnsembleHead(k, d_block, 1, positive=True)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x_mono = x[:, self.mono_idx] * self.mono_flip
-        h_mono = x_mono.unsqueeze(1) * F.softplus(self.r_mono_raw).unsqueeze(0)
-        if self.r_free is not None:
-            x_free = x[:, self.free_idx]
-            h_free = x_free.unsqueeze(1) * self.r_free.unsqueeze(0)
-            h = torch.cat([h_mono, h_free], dim=-1)
-        else:
-            h = h_mono
-        h = self.backbone(h)
-        return self.head(h).squeeze(-1)
-
-
-class MonotonicTabMMini(nn.Module):
-    """Monotonic-TabM v1 (single mixed stream)."""
-
-    def __init__(
-        self,
-        mono_signs: Sequence[int],
-        x_train_ref: torch.Tensor,
-        n_bins: int = 8,
-        k: int = 32,
-        d_block: int = 64,
-        n_blocks: int = 2,
-        dropout: float = 0.1,
-        diversity_sigma: float = 0.65,
-    ):
-        super().__init__()
-        self.k = k
-        mono_idx = [i for i, s in enumerate(mono_signs) if s != 0]
-        free_idx = [i for i, s in enumerate(mono_signs) if s == 0]
-        flip = [float(mono_signs[i]) for i in mono_idx]
-
-        self.register_buffer("mono_idx", torch.tensor(mono_idx, dtype=torch.long))
-        self.register_buffer("free_idx", torch.tensor(free_idx, dtype=torch.long))
-        self.register_buffer("mono_flip", torch.tensor(flip, dtype=torch.float32))
-
-        x_mono_ref = x_train_ref[:, self.mono_idx] * self.mono_flip
-        self.mono_ple = MonotonePLE.from_data(x_mono_ref, n_bins=n_bins)
-        n_mono_emb = len(mono_idx) * n_bins
-        n_free = len(free_idx)
-        d_in = n_mono_emb + n_free
-
-        raw_scales = torch.exp(torch.randn(k, n_mono_emb) * diversity_sigma)
-        raw_scales = raw_scales / raw_scales.mean(dim=-1, keepdim=True)
-        self.r_mono_raw = nn.Parameter(inv_softplus(raw_scales))
-
-        self.r_free = (
-            nn.Parameter(torch.randint(0, 2, (k, n_free)).float() * 2.0 - 1.0)
-            if n_free > 0
-            else None
-        )
-
-        layers: list[nn.Module] = []
-        layers.extend(
-            [
-                PartialMonotoneLinear(d_in, d_block, n_mono_in=n_mono_emb),
-                MixedMonotoneActivation(),
-                nn.Dropout(dropout),
-            ]
-        )
-        for _ in range(n_blocks - 1):
-            layers.extend(
-                [
-                    PartialMonotoneLinear(d_block, d_block, n_mono_in=d_block),
-                    MixedMonotoneActivation(),
-                    nn.Dropout(dropout),
-                ]
-            )
-        self.backbone = nn.Sequential(*layers)
-        self.head = LinearEnsembleHead(k, d_block, 1, positive=True)
-
-    def forward(self, x: torch.Tensor) -> torch.Tensor:
-        x_mono = x[:, self.mono_idx] * self.mono_flip
-        emb_mono = self.mono_ple(x_mono)
-        h_mono = emb_mono.unsqueeze(1) * F.softplus(self.r_mono_raw).unsqueeze(0)
-        if self.r_free is not None:
-            x_free = x[:, self.free_idx]
-            h_free = x_free.unsqueeze(1) * self.r_free.unsqueeze(0)
-            h = torch.cat([h_mono, h_free], dim=-1)
-        else:
-            h = h_mono
         h = self.backbone(h)
         return self.head(h).squeeze(-1)
 
