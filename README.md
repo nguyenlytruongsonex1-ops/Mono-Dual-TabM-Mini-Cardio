@@ -53,9 +53,12 @@ python run_ablation.py
 
 ---
 
-## Tóm tắt kết quả thực nghiệm (64/16/20 + Early Stopping)
+## Giao thức chuẩn duy nhất & Tóm tắt kết quả
 
-So sánh 4 mô hình lõi: `TabM-mini (gốc)` (tự do), `CMNN (Mono-MLP)`, `XGBoost (Mono)`, và **`Monotonic-TabM (v2 Dual)`**:
+- **Giao thức chính (áp dụng thống nhất cho toàn bộ bảng):** Stratified **64/16/20** (train/val/test), imputer + z-score fit duy nhất trên train (64%), Early Stopping theo `val_loss` (NN: `max_epochs=200, patience=15`; XGBoost: `n_estimators=500, early_stopping_rounds=20`).
+- **Nguồn đợt chạy:**
+  - **Bảng Benchmark chính (dưới đây & Mục 3 PDF):** `python run_baselines_benchmark.py` (4 mô hình lõi × 3 dataset; Cleveland & Framingham 5 seeds `42..46`, Cardio 70K 3 seeds `42..44`; CMNN chuẩn ICML 2023).
+  - **Bảng Ablation (Mục 5 PDF & `LABNOTE.md`):** `python run_ablation.py` (5 biến thể Leave-One-Out × 2 dataset × 5 seeds `42..46`, cùng giao thức 64/16/20).
 
 | Dataset | Model | ROC-AUC ↑ | PR-AUC ↑ | Brier ↓ | Pair% | Grad% |
 | :--- | :--- | :---: | :---: | :---: | ---: | ---: |

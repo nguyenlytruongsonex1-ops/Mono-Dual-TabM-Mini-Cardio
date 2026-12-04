@@ -1,13 +1,8 @@
-"""Real-world Medical Domain Benchmark helpers for Monotonic-TabM v2:
-  Dataset 1: Framingham Heart Study (10-year CHD risk, 4,240 patients, 15 features)
-  Dataset 2: Cardiovascular Disease (70K screening records, 11 features)
-
-Compares:
-  - TabM-mini (unconstrained baseline)
-  - Monotonic-TabM v2 (Dual-Stream + BoundedMonotonePLE + Log-Normal init + MixedActivation)
-
-Metrics:
-  - ROC-AUC, PR-AUC, Brier Score, Pairwise Violation %, Autograd Gradient Violation %, Diversity
+"""Shared utilities for the 64/16/20 medical benchmark & ablation protocol:
+  - Dataset loaders (Framingham, Cardio 70K)
+  - Stratified 64/16/20 split & leakage-free 3-way preprocessing
+  - Classifier training with validation early stopping
+  - Metrics: ROC-AUC, PR-AUC, Brier, Pairwise & Autograd Violation %, Diversity
 """
 
 from __future__ import annotations
@@ -22,8 +17,6 @@ import torch
 import torch.nn as nn
 import torch.nn.functional as F
 from torch.utils.data import DataLoader, TensorDataset
-
-from monotonic_tabm import DualStreamMonotonicTabM, TabMMini
 
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
 
@@ -93,22 +86,6 @@ def stratified_train_val_test_split(
         X_tr_full, y_tr_full, test_ratio=val_ratio_of_train, seed=seed + 1000
     )
     return X_tr, y_tr, X_val, y_val, X_te, y_te
-
-
-def preprocess_split(
-    X_train: np.ndarray, X_test: np.ndarray
-) -> Tuple[torch.Tensor, torch.Tensor]:
-    # Median imputation fitted ONLY on train
-    medians = np.nanmedian(X_train, axis=0)
-    X_tr = np.where(np.isnan(X_train), medians, X_train)
-    X_te = np.where(np.isnan(X_test), medians, X_test)
-    # Standardize with positive std (strictly preserves monotonicity)
-    mean = X_tr.mean(axis=0)
-    std = X_tr.std(axis=0)
-    std = np.where(std < 1e-6, 1.0, std)
-    X_tr = (X_tr - mean) / std
-    X_te = (X_te - mean) / std
-    return torch.tensor(X_tr, dtype=torch.float32), torch.tensor(X_te, dtype=torch.float32)
 
 
 def preprocess_split_3way(
@@ -347,75 +324,3 @@ def evaluate_classifier(
         "grad_viol_pct": grad_viol_pct,
         "diversity": diversity,
     }
-
-
-def run_benchmark(
-    title: str,
-    X: np.ndarray,
-    y: np.ndarray,
-    mono_signs: list[int],
-    seeds: list[int],
-    epochs: int,
-    batch_size: int,
-) -> None:
-    pos_rate = 100.0 * y.mean()
-    n_mono = sum(1 for s in mono_signs if s != 0)
-    print(f"\n=== {title} | N={len(y):,}, Features={X.shape[1]} (Mono={n_mono}, Free={X.shape[1]-n_mono}), Pos={pos_rate:.1f}% ===")
-    names = ["TabM-mini (gốc)", "Monotonic-TabM (v2 Dual)"]
-    results = {name: [] for name in names}
-
-    for seed in seeds:
-        X_tr_np, y_tr_np, X_te_np, y_te_np = stratified_split(X, y, test_ratio=0.2, seed=seed)
-        X_tr, X_te = preprocess_split(X_tr_np, X_te_np)
-        y_tr = torch.tensor(y_tr_np, dtype=torch.float32)
-
-        builders = {
-            "TabM-mini (gốc)": lambda: TabMMini(d_in=X.shape[1], k=32, d_block=64, n_blocks=2),
-            "Monotonic-TabM (v2 Dual)": lambda: DualStreamMonotonicTabM(
-                mono_signs=mono_signs, x_train_ref=X_tr, n_bins=8, k=32, d_mono=40, d_free=24, n_blocks=2
-            ),
-        }
-        for name in names:
-            torch.manual_seed(seed)
-            model = builders[name]()
-            train_classifier(model, X_tr, y_tr, epochs=epochs, batch_size=batch_size)
-            m = evaluate_classifier(model, X_te, y_te_np, mono_signs)
-            results[name].append(m)
-
-    header = (
-        f"{'Model':<25} | {'Params':>6} | {'ROC-AUC':>13} | {'PR-AUC':>13} | "
-        f"{'Brier':>13} | {'Pair%':>6} | {'Grad%':>6} | {'Div':>6}"
-    )
-    print(header)
-    print("-" * len(header))
-    for name in names:
-        rows = results[name]
-        p = rows[0]["params"]
-        auc_m, auc_s = np.mean([r["roc_auc"] for r in rows]), np.std([r["roc_auc"] for r in rows])
-        pr_m, pr_s = np.mean([r["pr_auc"] for r in rows]), np.std([r["pr_auc"] for r in rows])
-        br_m, br_s = np.mean([r["brier"] for r in rows]), np.std([r["brier"] for r in rows])
-        pv = np.mean([r["pair_viol_pct"] for r in rows])
-        gv = np.mean([r["grad_viol_pct"] for r in rows])
-        dv = np.mean([r["diversity"] for r in rows])
-        print(
-            f"{name:<25} | {p:>6d} | {auc_m:>6.4f}±{auc_s:<6.4f} | {pr_m:>6.4f}±{pr_s:<6.4f} | "
-            f"{br_m:>6.4f}±{br_s:<6.4f} | {pv:>5.2f}% | {gv:>5.2f}% | {dv:>6.4f}"
-        )
-
-
-def main() -> None:
-    X_f, y_f, _, signs_f = load_framingham()
-    run_benchmark(
-        "Framingham Heart Study (5-seed)",
-        X_f, y_f, signs_f, seeds=[42, 43, 44, 45, 46], epochs=60, batch_size=128
-    )
-
-    X_c, y_c, _, signs_c = load_cardio()
-    run_benchmark(
-        "Cardiovascular Disease 70K (3-seed)",
-        X_c, y_c, signs_c, seeds=[42, 43, 44], epochs=25, batch_size=512
-    )
-
-
-if __name__ == "__main__":
-    main()
