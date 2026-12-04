@@ -77,6 +77,29 @@ class TestStreamlinedModels(unittest.TestCase):
             self.assertEqual(metrics["pair_viol_pct"], 0.0)
             self.assertEqual(metrics["grad_viol_pct"], 0.0)
 
+    def test_cmnn_paper_spec_abs_and_dropout(self) -> None:
+        from run_baselines_benchmark import CMNNActivation, CMNNLinear
+
+        act = CMNNActivation()
+        # 3 units: [convex ReLU, concave -ReLU(-x), saturated clamp(-1, 1)]
+        x = torch.tensor([[-2.0, -2.0, -2.0], [0.5, 0.5, 0.5], [2.0, 2.0, 2.0]])
+        y = act(x)
+        expected = torch.tensor([[0.0, -2.0, -1.0], [0.5, 0.0, 0.5], [2.0, 0.0, 1.0]])
+        torch.testing.assert_close(y, expected)
+
+        layer = CMNNLinear(in_features=4, out_features=3, n_mono_in=2)
+        with torch.no_grad():
+            layer.weight_mono.zero_()
+            layer.weight_free.zero_()
+            layer.bias.zero_()
+        # |W| allows exact zero weight (unlike softplus)
+        out = layer(torch.ones(2, 4))
+        torch.testing.assert_close(out, torch.zeros(2, 3))
+
+        model = ConstrainedMonotonicMLP(mono_signs=[+1, -1, 0, 0], d_hidden=12, n_layers=2, dropout=0.1)
+        has_dropout = any(isinstance(m, torch.nn.Dropout) for m in model.modules())
+        self.assertTrue(has_dropout)
+
 
 class TestSplitAndEarlyStopping(unittest.TestCase):
     def test_stratified_64_16_20_split_and_no_leakage(self) -> None:

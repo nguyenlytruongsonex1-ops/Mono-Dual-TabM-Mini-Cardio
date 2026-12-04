@@ -13,21 +13,18 @@ Compares:
 from __future__ import annotations
 
 import argparse
+import math
 import os
 from typing import Sequence, Tuple
 
 import numpy as np
 import torch
 import torch.nn as nn
+import torch.nn.functional as F
 from sklearn.metrics import average_precision_score, roc_auc_score
 from xgboost import XGBClassifier
 
-from monotonic_tabm import (
-    DualStreamMonotonicTabM,
-    MixedMonotoneActivation,
-    PartialMonotoneLinear,
-    TabMMini,
-)
+from monotonic_tabm import DualStreamMonotonicTabM, TabMMini
 from run_medical_benchmark import (
     DATA_DIR,
     evaluate_classifier,
@@ -75,15 +72,65 @@ def load_cleveland() -> Tuple[np.ndarray, np.ndarray, list[str], list[int]]:
     return X, y, feature_names, mono_signs
 
 
-class ConstrainedMonotonicMLP(nn.Module):
-    """Single-network Constrained Monotonic MLP (CMNN baseline).
-
-    Reorders inputs into [monotone (sign-flipped to +1), free] and applies
-    PartialMonotoneLinear + MixedMonotoneActivation across all layers.
-    Returns (B, 1) logits to match the (B, k) interface of TabM classifiers.
+class CMNNActivation(nn.Module):
+    """Exact 3-branch monotonic activation from CMNN (Runje & Shankaranarayana, ICML 2023):
+    convex ReLU(x), concave -ReLU(-x), and saturated clamp(x, -1, 1).
     """
 
-    def __init__(self, mono_signs: Sequence[int], d_hidden: int = 64, n_layers: int = 2):
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        d = x.shape[-1]
+        c1 = d // 3
+        c2 = (2 * d) // 3
+        a = F.relu(x[..., :c1])
+        b = -F.relu(-x[..., c1:c2])
+        c = x[..., c2:].clamp(-1.0, 1.0)
+        return torch.cat([a, b, c], dim=-1)
+
+
+class CMNNLinear(nn.Module):
+    """CMNN linear layer constraining monotone input weights via |W| >= 0."""
+
+    def __init__(self, in_features: int, out_features: int, n_mono_in: int):
+        super().__init__()
+        self.n_mono_in = n_mono_in
+        self.n_free_in = in_features - n_mono_in
+        bound = 1.0 / math.sqrt(max(in_features, 1))
+        self.weight_mono = (
+            nn.Parameter(torch.empty(out_features, n_mono_in).uniform_(-bound, bound))
+            if n_mono_in > 0
+            else None
+        )
+        self.weight_free = (
+            nn.Parameter(torch.empty(out_features, self.n_free_in).uniform_(-bound, bound))
+            if self.n_free_in > 0
+            else None
+        )
+        self.bias = nn.Parameter(torch.zeros(out_features))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        out = self.bias
+        if self.weight_mono is not None:
+            out = out + F.linear(x[..., : self.n_mono_in], self.weight_mono.abs())
+        if self.weight_free is not None:
+            out = out + F.linear(x[..., self.n_mono_in :], self.weight_free)
+        return out
+
+
+class ConstrainedMonotonicMLP(nn.Module):
+    """Constrained Monotonic Neural Network (CMNN, Runje & Shankaranarayana, ICML 2023).
+
+    Reorders inputs into [monotone (sign-flipped to +1), free], constrains monotone
+    weights with |W|, applies 3-branch CMNNActivation + Dropout across hidden layers,
+    and returns (B, 1) logits to match the (B, k) interface of TabM classifiers.
+    """
+
+    def __init__(
+        self,
+        mono_signs: Sequence[int],
+        d_hidden: int = 64,
+        n_layers: int = 2,
+        dropout: float = 0.1,
+    ):
         super().__init__()
         mono_idx = [i for i, s in enumerate(mono_signs) if s != 0]
         free_idx = [i for i, s in enumerate(mono_signs) if s == 0]
@@ -96,14 +143,15 @@ class ConstrainedMonotonicMLP(nn.Module):
         layers: list[nn.Module] = []
         in_dim = d_in
         for _ in range(n_layers):
-            layers.append(PartialMonotoneLinear(in_dim, d_hidden, n_mono_in=n_mono))
-            layers.append(MixedMonotoneActivation())
+            layers.append(CMNNLinear(in_dim, d_hidden, n_mono_in=n_mono))
+            layers.append(CMNNActivation())
+            layers.append(nn.Dropout(dropout))
             in_dim = d_hidden
             # All hidden activations are monotone non-decreasing, so all hidden units
             # remain monotone wrt the monotone input subset.
             n_mono = d_hidden
         self.net = nn.Sequential(*layers)
-        self.head = PartialMonotoneLinear(d_hidden, 1, n_mono_in=d_hidden)
+        self.head = CMNNLinear(d_hidden, 1, n_mono_in=d_hidden)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x_ord = x[:, self.perm] * self.flip
