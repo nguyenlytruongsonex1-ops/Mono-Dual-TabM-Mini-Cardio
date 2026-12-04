@@ -12,12 +12,13 @@ Báo cáo đầy đủ (kiến trúc, giới thiệu dataset, bảng số liệu
 .
 ├── monotonic_tabm.py            # Kiến trúc TabMMini & DualStreamMonotonicTabM
 ├── run_baselines_benchmark.py   # Benchmark chính: 3 dataset × 4 mô hình lõi (64/16/20 + early stopping)
+├── run_ablation.py              # Ablation study (Leave-One-Out) trên Cleveland & Framingham
 ├── run_medical_benchmark.py     # Loaders, split 64/16/20, preprocessing không rò rỉ, train & eval
 ├── verify_and_benchmark.py      # Kiểm chứng hồi quy synthetic & OOD
 ├── tests/test_monotonic_tabm.py # Unit tests (shape, gradient, 0% vi phạm đơn điệu, split & early stopping)
 ├── data/                        # 3 dataset tim mạch (cleveland.data, framingham.csv, cardio.arff)
 ├── report/
-│   └── monotonic_tabm_report.pdf # Báo cáo tinh gọn (2 trang A4)
+│   └── monotonic_tabm_report.pdf # Báo cáo tinh gọn (3 trang A4: kiến trúc, benchmark, ablation)
 ├── LABNOTE.md                   # Sổ tay ghi nhận thực nghiệm
 └── requirements.txt
 ```
@@ -45,6 +46,9 @@ python run_baselines_benchmark.py --smoke
 
 # 3. Chạy full benchmark (3 dataset × 4 mô hình, max_epochs=200, patience=15)
 python run_baselines_benchmark.py
+
+# 4. Chạy ablation study (Cleveland & Framingham, 5-seed; thêm --smoke để chạy nhanh)
+python run_ablation.py
 ```
 
 ---
