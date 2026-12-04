@@ -173,9 +173,14 @@ class DualStreamMonotonicTabM(nn.Module):
         n_blocks: int = 2,
         dropout: float = 0.1,
         diversity_sigma: float = 0.65,
+        use_ple: bool = True,
+        use_mixed_act: bool = True,
+        use_conditioning: bool = True,
     ):
         super().__init__()
         self.k = k
+        self.use_ple = use_ple
+        self.use_conditioning = use_conditioning
         mono_idx = [i for i, s in enumerate(mono_signs) if s != 0]
         free_idx = [i for i, s in enumerate(mono_signs) if s == 0]
         flip = [float(mono_signs[i]) for i in mono_idx]
@@ -184,9 +189,13 @@ class DualStreamMonotonicTabM(nn.Module):
         self.register_buffer("free_idx", torch.tensor(free_idx, dtype=torch.long))
         self.register_buffer("mono_flip", torch.tensor(flip, dtype=torch.float32))
 
-        x_mono_ref = x_train_ref[:, self.mono_idx] * self.mono_flip
-        self.mono_ple = BoundedMonotonePLE.from_data(x_mono_ref, n_bins=n_bins)
-        n_mono_in = len(mono_idx) * (n_bins + 1)
+        if use_ple:
+            x_mono_ref = x_train_ref[:, self.mono_idx] * self.mono_flip
+            self.mono_ple: nn.Module | None = BoundedMonotonePLE.from_data(x_mono_ref, n_bins=n_bins)
+            n_mono_in = len(mono_idx) * (n_bins + 1)
+        else:
+            self.mono_ple = None
+            n_mono_in = len(mono_idx)
         n_free_in = len(free_idx)
         self.has_free = n_free_in > 0
 
@@ -203,7 +212,7 @@ class DualStreamMonotonicTabM(nn.Module):
 
         self.mono_layers = nn.ModuleList()
         self.free_layers = nn.ModuleList()
-        self.mono_act = MixedMonotoneActivation()
+        self.mono_act: nn.Module = MixedMonotoneActivation() if use_mixed_act else nn.ReLU()
         self.free_act = nn.ReLU()
         self.drop = nn.Dropout(dropout)
 
@@ -212,8 +221,9 @@ class DualStreamMonotonicTabM(nn.Module):
         for _ in range(n_blocks):
             if self.has_free:
                 self.free_layers.append(nn.Linear(in_f, d_free))
+                mono_in_dim = in_m + in_f if use_conditioning else in_m
                 self.mono_layers.append(
-                    PartialMonotoneLinear(in_m + in_f, d_mono, n_mono_in=in_m)
+                    PartialMonotoneLinear(mono_in_dim, d_mono, n_mono_in=in_m)
                 )
                 in_f = d_free
             else:
@@ -229,12 +239,14 @@ class DualStreamMonotonicTabM(nn.Module):
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         x_mono = x[:, self.mono_idx] * self.mono_flip
-        h_m = self.mono_ple(x_mono).unsqueeze(1) * F.softplus(self.r_mono_raw).unsqueeze(0)
+        mono_feat = self.mono_ple(x_mono) if self.mono_ple is not None else x_mono
+        h_m = mono_feat.unsqueeze(1) * F.softplus(self.r_mono_raw).unsqueeze(0)
 
         if self.has_free:
             h_f = x[:, self.free_idx].unsqueeze(1) * self.r_free.unsqueeze(0)
             for m_layer, f_layer in zip(self.mono_layers, self.free_layers):
-                h_m_next = self.drop(self.mono_act(m_layer(torch.cat([h_m, h_f], dim=-1))))
+                m_in = torch.cat([h_m, h_f], dim=-1) if self.use_conditioning else h_m
+                h_m_next = self.drop(self.mono_act(m_layer(m_in)))
                 h_f_next = self.drop(self.free_act(f_layer(h_f)))
                 h_m, h_f = h_m_next, h_f_next
             out = self.head_mono(h_m) + self.head_free(h_f)

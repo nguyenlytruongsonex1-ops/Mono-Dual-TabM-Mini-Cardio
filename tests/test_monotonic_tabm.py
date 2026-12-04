@@ -100,6 +100,41 @@ class TestStreamlinedModels(unittest.TestCase):
         has_dropout = any(isinstance(m, torch.nn.Dropout) for m in model.modules())
         self.assertTrue(has_dropout)
 
+    def test_dual_stream_ablation_variants(self) -> None:
+        torch.manual_seed(7)
+        x_tr = torch.randn(64, 6)
+        x_te = torch.randn(32, 6)
+        y_te_np = (x_te[:, 0] - x_te[:, 1] > 0).numpy().astype(np.int64)
+        mono_signs = [+1, -1, +1, 0, 0, -1]
+
+        variants = [
+            dict(use_ple=False),
+            dict(diversity_sigma=0.0),
+            dict(use_mixed_act=False),
+            dict(use_conditioning=False),
+        ]
+        for kwargs in variants:
+            model = DualStreamMonotonicTabM(
+                mono_signs=mono_signs,
+                x_train_ref=x_tr,
+                n_bins=4,
+                k=8,
+                d_mono=12,
+                d_free=8,
+                n_blocks=2,
+                **kwargs,
+            )
+            out = model(x_te)
+            self.assertEqual(tuple(out.shape), (32, 8))
+            out.mean().backward()
+            grads = [p.grad for p in model.parameters() if p.requires_grad and p.grad is not None]
+            self.assertGreater(len(grads), 0)
+            for g in grads:
+                self.assertTrue(torch.isfinite(g).all())
+            m = rmb.evaluate_classifier(model, x_te, y_te_np, mono_signs, n_perturb=300)
+            self.assertEqual(m["pair_viol_pct"], 0.0, f"Failed pair monotonicity for {kwargs}")
+            self.assertEqual(m["grad_viol_pct"], 0.0, f"Failed grad monotonicity for {kwargs}")
+
 
 class TestSplitAndEarlyStopping(unittest.TestCase):
     def test_stratified_64_16_20_split_and_no_leakage(self) -> None:
