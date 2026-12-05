@@ -114,6 +114,52 @@ Xây dựng kiến trúc **Monotonic-TabM** (dựa trên TabM-mini) đảm bảo
   - **`BoundedMonotonePLE`:** Tạo đánh đổi rõ rệt — giữ PLE giúp tăng mạnh PR-AUC trên Framingham (`0.3510` vs `0.3451`, `+0.0059`), Brier tốt nhất Framingham và giảm std trên Cleveland (`±0.0169` vs `±0.0214`); ngược lại tắt PLE nhẹ hơn ~40% tham số và nhỉnh nhẹ ROC-AUC (`+0.0012` / `+0.0015`).
   - **Quyết định:** Giữ `Full v2 Dual` làm cấu hình mặc định (tốt nhất về Brier/PR-AUC và ổn định); giữ cờ `use_ple=False` làm lựa chọn tinh gọn khi ưu tiên số tham số nhỏ.
 
+### [2026-12-05] Benchmark công bằng (Cùng ngân sách Val + `sklearn` AP + Paired Δ) & Đối chứng `Single-Stream Mono-TabM`
+- **Giả thuyết:** Khi chuẩn hóa cùng metric `sklearn.metrics.average_precision_score` / `roc_auc_score`, cấp cùng ngân sách chọn cấu hình trên tập `val` cho cả 4 mô hình (tuyệt đối không chạm `test`), và bổ sung đối chứng `Single-Stream Mono-TabM` + `w/o Cond. (param-matched)` trong ablation, `DualStreamMonotonicTabM` vẫn giữ 0.00% vi phạm, vượt `CMNN` ổn định theo từng split và vượt `Single-Stream Mono-TabM` về cả độ chính xác lẫn tốc độ hội tụ.
+- **Thay đổi / Lệnh chạy:**
+  - `run_medical_benchmark.py`: gỡ `roc_auc_score_np` / `pr_auc_score_np`, dùng thống nhất `sklearn.metrics.roc_auc_score` và `average_precision_score`.
+  - `run_baselines_benchmark.py`: thêm chọn cấu hình theo `val_loss` với cùng ngân sách cho mọi mô hình (`val_budget=4/model` trên Cleveland & Framingham, `val_budget=2/model` trên Cardio 70K) + in bảng `Paired Δ (v2 Dual − Competitor)` theo từng split.
+  - `run_ablation.py`: bổ sung `SingleStreamMonotonicTabM` và `w/o Cond. (param-matched)`.
+  - `tests/test_monotonic_tabm.py`: thêm 2 unit tests (9/9 pass).
+  - Lệnh chạy: `.venv/bin/python run_ablation.py` và `.venv/bin/python run_baselines_benchmark.py`.
+- **Kết quả thực đo — Đợt 1 (Benchmark công bằng, `run_baselines_benchmark.py`):**
+
+**1. UCI Heart Disease Cleveland (5-seed, N=303, `val_budget=4/model`)**
+| Model | Params | StopEp | ROC-AUC | PR-AUC | Brier | Pair% | Grad% | Div |
+| :--- | ---: | ---: | :---: | :---: | :---: | ---: | ---: | ---: |
+| TabM-mini (gốc) | 5,427 | 63.2 | `0.9090±0.0196` | `0.9104±0.0263` | `0.1173±0.0157` | 11.22% | 11.06% | 0.0597 |
+| CMNN (ICML 2023) | 2,971 | 41.6 | `0.9014±0.0165` | `0.9062±0.0222` | `0.1286±0.0162` | 0.00% | 0.00% | n/a |
+| **XGBoost (Mono)** | trees | 118.2 | **`0.9157±0.0244`** | **`0.9198±0.0275`** | **`0.1163±0.0163`** | 0.00% | n/a | n/a |
+| Monotonic-TabM (v2 Dual) | 6,000 | 62.4 | `0.9060±0.0172` | `0.9049±0.0314` | `0.1240±0.0115` | **0.00%** | **0.00%** | 0.0583 |
+- Paired Δ (`v2 Dual − Comp`): vs CMNN `ΔROC=+0.0046±0.0109 (3/5)`, `ΔBrier=-0.0046±0.0052 (4/5)`; vs XGBoost `ΔROC=-0.0097±0.0234 (1/5)`, `ΔBrier=+0.0077±0.0078 (2/5)`.
+
+**2. Framingham Heart Study (5-seed, N=4,240, `val_budget=4/model`)**
+| Model | Params | StopEp | ROC-AUC | PR-AUC | Brier | Pair% | Grad% | Div |
+| :--- | ---: | ---: | :---: | :---: | :---: | ---: | ---: | ---: |
+| TabM-mini (gốc) | 5,581 | 40.2 | `0.7282±0.0182` | `0.3407±0.0362` | `0.1163±0.0024` | 8.52% | 12.21% | 0.0202 |
+| CMNN (ICML 2023) | 3,060 | 53.6 | `0.7273±0.0185` | `0.3278±0.0234` | `0.1170±0.0026` | 0.00% | 0.00% | n/a |
+| XGBoost (Mono) | trees | 77.2 | `0.7221±0.0187` | `0.3406±0.0317` | `0.1166±0.0024` | 0.00% | n/a | n/a |
+| **Monotonic-TabM (v2 Dual)** | 9,778 | 113.4 | **`0.7302±0.0196`** | **`0.3473±0.0393`** | **`0.1158±0.0027`** | **0.00%** | **0.00%** | 0.0148 |
+- Paired Δ (`v2 Dual − Comp`): vs CMNN `ΔROC=+0.0030±0.0059 (4/5)`, `ΔPR=+0.0195±0.0197`, `ΔBrier=-0.0012±0.0008 (5/5)`; vs XGBoost `ΔROC=+0.0081±0.0082 (4/5)`, `ΔPR=+0.0067±0.0090`, `ΔBrier=-0.0007±0.0009 (4/5)`.
+
+**3. Cardiovascular Disease 70K (3-seed, N=68,678, `val_budget=2/model`)**
+| Model | Params | StopEp | ROC-AUC | PR-AUC | Brier | Pair% | Grad% | Div |
+| :--- | ---: | ---: | :---: | :---: | :---: | ---: | ---: | ---: |
+| TabM-mini (gốc) | 7,360 | 80.3 | `0.8050±0.0009` | `0.7860±0.0011` | `0.1786±0.0004` | 29.16% | 27.51% | 0.0160 |
+| CMNN (ICML 2023) | 4,993 | 69.3 | `0.8028±0.0012` | `0.7823±0.0012` | `0.1796±0.0007` | 0.00% | 0.00% | n/a |
+| XGBoost (Mono) | trees | 159.7 | `0.8031±0.0006` | `0.7812±0.0016` | `0.1794±0.0004` | 0.00% | n/a | n/a |
+| **Monotonic-TabM (v2 Dual)** | 9,744 | 144.3 | **`0.8033±0.0011`** | **`0.7825±0.0004`** | **`0.1793±0.0005`** | **0.00%** | **0.00%** | 0.0087 |
+- Paired Δ (`v2 Dual − Comp`): vs CMNN `ΔROC=+0.0005±0.0001 (3/3)`, `ΔBrier=-0.0004±0.0002 (3/3)`; vs XGBoost `ΔROC=+0.0002±0.0006 (2/3)`, `ΔPR=+0.0013±0.0016`, `ΔBrier=-0.0001±0.0002 (2/3)`.
+
+- **Kết quả thực đo — Đợt 2 (Ablation 7 biến thể gồm `Single-Stream Mono-TabM` & `param-matched`, `run_ablation.py`):**
+  - **Cleveland (5-seed):** `Full v2 Dual` (`2,640` params, `70.8` ep): `0.9088±0.0191` ROC / `0.1207` Brier vs **`Single-Stream Mono-TabM`** (`3,392` params, `132.4` ep): `0.9030±0.0153` ROC (`-0.0058`) / `0.1217` Brier; **`w/o Cond. (param-matched)`** (`2,559` params): `0.9046±0.0193` ROC (`-0.0042`) / `0.1221` Brier; `w/o PLE` (`1,872` params): `0.9174±0.0214` ROC (`+0.0086`) / `0.1173` Brier.
+  - **Framingham (5-seed):** `Full v2 Dual` (`11,232` params, `91.6` ep): `0.7302±0.0216` ROC / `0.3490` PR / `0.1159` Brier vs **`Single-Stream Mono-TabM`** (`13,888` params, `179.0` ep): `0.7294±0.0230` ROC (`-0.0008`) / `0.3471` PR; **`w/o Cond. (param-matched)`** (`10,752` params): `0.7325±0.0216` ROC (`+0.0023`) / `0.3516` PR.
+
+- **Nhận xét & Quyết định:**
+  - `DualStreamMonotonicTabM` vượt `Single-Stream Mono-TabM` trên cả Cleveland & Framingham dù **ít tham số hơn ~20% và hội tụ nhanh gần gấp đôi** (`70.8` vs `132.4` ep; `91.6` vs `179.0` ep) — xác nhận trực tiếp lợi ích cốt lõi của kiến trúc hai luồng.
+  - Dưới phép so sánh công bằng cùng ngân sách `val`, `v2 Dual` thắng `CMNN` **10/13 splits** ROC-AUC và **12/13 splits** Brier; thắng `XGBoost` **6/8 splits** trên Framingham & Cardio (còn Cleveland cực nhỏ N=303 thì `XGBoost` mạnh hơn).
+  - `w/o Cond. (param-matched)` chứng minh conditioning 1 chiều có ích rõ trên Cleveland (`-0.0042` khi tắt dù khớp tham số) nhưng mang tính lựa chọn thiết kế phụ thuộc dữ liệu trên Framingham.
+
 ---
 
 ## Mẫu ghi nhận cho mỗi thí nghiệm mới

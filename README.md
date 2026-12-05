@@ -55,22 +55,23 @@ python run_ablation.py
 
 ## Giao thức chuẩn duy nhất & Tóm tắt kết quả
 
-- **Giao thức chính (áp dụng thống nhất cho toàn bộ bảng):** Stratified **64/16/20** (train/val/test), imputer + z-score fit duy nhất trên train (64%), Early Stopping theo `val_loss` (NN: `max_epochs=200, patience=15`; XGBoost: `n_estimators=500, early_stopping_rounds=20`).
+- **Giao thức chính (áp dụng thống nhất cho toàn bộ bảng):** Stratified **64/16/20** (train/val/test), imputer + z-score fit duy nhất trên train (64%), Early Stopping theo `val_loss` (NN: `max_epochs=200, patience=15`; XGBoost: `n_estimators=500, early_stopping_rounds=20`), cùng metric `sklearn.metrics.roc_auc_score` & `average_precision_score` cho mọi mô hình.
+- **Công bằng hyperparameter (không chạm test):** Mọi mô hình dùng **cùng ngân sách chọn cấu hình trên tập `val`** (`4 cấu hình/mô hình` trên Cleveland & Framingham; `2 cấu hình/mô hình` trên Cardio 70K).
 - **Nguồn đợt chạy:**
-  - **Bảng Benchmark chính (dưới đây & Mục 3 PDF):** `python run_baselines_benchmark.py` (4 mô hình lõi × 3 dataset; Cleveland & Framingham 5 seeds `42..46`, Cardio 70K 3 seeds `42..44`; CMNN chuẩn ICML 2023).
-  - **Bảng Ablation (Mục 5 PDF & `LABNOTE.md`):** `python run_ablation.py` (5 biến thể Leave-One-Out × 2 dataset × 5 seeds `42..46`, cùng giao thức 64/16/20).
+  - **Đợt 1 — Benchmark chính (bảng dưới):** `python run_baselines_benchmark.py` (4 mô hình lõi × 3 dataset; Cleveland & Framingham 5 seeds `42..46`, Cardio 70K 3 seeds `42..44`).
+  - **Đợt 2 — Ablation & Đối chứng `Single-Stream Mono-TabM`:** `python run_ablation.py` (7 biến thể × 2 dataset × 5 seeds `42..46`, ghi đầy đủ tại `LABNOTE.md`).
 
 | Dataset | Model | ROC-AUC ↑ | PR-AUC ↑ | Brier ↓ | Pair% | Grad% |
 | :--- | :--- | :---: | :---: | :---: | ---: | ---: |
-| **Cleveland** (N=303, 5-seed) | TabM-mini (gốc) | `0.9134±0.0200` | `0.9145±0.0255` | `0.1153±0.0161` | 10.69% | 10.42% |
-| | CMNN (ICML 2023) | `0.9065±0.0191` | `0.9082±0.0222` | `0.1267±0.0165` | 0.00% | 0.00% |
-| | XGBoost (Mono) | `0.9134±0.0205` | `0.9145±0.0240` | `0.1192±0.0120` | 0.00% | n/a |
-| | **Monotonic-TabM (v2 Dual)** | `0.9120±0.0169` | `0.9081±0.0325` | `0.1208±0.0114` | **0.00%** | **0.00%** |
-| **Framingham** (N=4,240, 5-seed) | TabM-mini (gốc) | `0.7283±0.0181` | `0.3408±0.0364` | `0.1164±0.0024` | 6.98% | 9.07% |
-| | CMNN (ICML 2023) | `0.7257±0.0186` | `0.3335±0.0321` | `0.1169±0.0031` | 0.00% | 0.00% |
-| | XGBoost (Mono) | `0.7217±0.0178` | `0.3350±0.0336` | `0.1167±0.0024` | 0.00% | n/a |
-| | **Monotonic-TabM (v2 Dual)** | **`0.7306±0.0210`** | **`0.3510±0.0406`** | **`0.1157±0.0028`** | **0.00%** | **0.00%** |
-| **Cardio 70K** (N=68,678, 3-seed) | TabM-mini (gốc) | `0.8050±0.0009` | `0.7860±0.0011` | `0.1786±0.0004` | 29.16% | 27.51% |
-| | CMNN (ICML 2023) | `0.8027±0.0012` | `0.7825±0.0014` | `0.1797±0.0007` | 0.00% | 0.00% |
+| **Cleveland** (N=303, 5-seed, budget=4) | TabM-mini (gốc) | `0.9090±0.0196` | `0.9104±0.0263` | `0.1173±0.0157` | 11.22% | 11.06% |
+| | CMNN (ICML 2023) | `0.9014±0.0165` | `0.9062±0.0222` | `0.1286±0.0162` | 0.00% | 0.00% |
+| | **XGBoost (Mono)** | **`0.9157±0.0244`** | **`0.9198±0.0275`** | **`0.1163±0.0163`** | 0.00% | n/a |
+| | Monotonic-TabM (v2 Dual) | `0.9060±0.0172` | `0.9049±0.0314` | `0.1240±0.0115` | **0.00%** | **0.00%** |
+| **Framingham** (N=4,240, 5-seed, budget=4) | TabM-mini (gốc) | `0.7282±0.0182` | `0.3407±0.0362` | `0.1163±0.0024` | 8.52% | 12.21% |
+| | CMNN (ICML 2023) | `0.7273±0.0185` | `0.3278±0.0234` | `0.1170±0.0026` | 0.00% | 0.00% |
+| | XGBoost (Mono) | `0.7221±0.0187` | `0.3406±0.0317` | `0.1166±0.0024` | 0.00% | n/a |
+| | **Monotonic-TabM (v2 Dual)** | **`0.7302±0.0196`** | **`0.3473±0.0393`** | **`0.1158±0.0027`** | **0.00%** | **0.00%** |
+| **Cardio 70K** (N=68,678, 3-seed, budget=2) | TabM-mini (gốc) | `0.8050±0.0009` | `0.7860±0.0011` | `0.1786±0.0004` | 29.16% | 27.51% |
+| | CMNN (ICML 2023) | `0.8028±0.0012` | `0.7823±0.0012` | `0.1796±0.0007` | 0.00% | 0.00% |
 | | XGBoost (Mono) | `0.8031±0.0006` | `0.7812±0.0016` | `0.1794±0.0004` | 0.00% | n/a |
-| | **Monotonic-TabM (v2 Dual)** | **`0.8033±0.0013`** | **`0.7826±0.0004`** | **`0.1793±0.0005`** | **0.00%** | **0.00%** |
+| | **Monotonic-TabM (v2 Dual)** | **`0.8033±0.0011`** | **`0.7825±0.0004`** | **`0.1793±0.0005`** | **0.00%** | **0.00%** |

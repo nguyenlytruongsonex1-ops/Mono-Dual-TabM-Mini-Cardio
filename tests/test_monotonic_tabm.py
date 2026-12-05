@@ -135,6 +135,38 @@ class TestStreamlinedModels(unittest.TestCase):
             self.assertEqual(m["pair_viol_pct"], 0.0, f"Failed pair monotonicity for {kwargs}")
             self.assertEqual(m["grad_viol_pct"], 0.0, f"Failed grad monotonicity for {kwargs}")
 
+    def test_single_stream_mono_tabm_zero_violations(self) -> None:
+        from run_ablation import SingleStreamMonotonicTabM
+
+        torch.manual_seed(11)
+        x_tr = torch.randn(64, 6)
+        x_te = torch.randn(32, 6)
+        y_te_np = (x_te[:, 0] - x_te[:, 1] > 0).numpy().astype(np.int64)
+        mono_signs = [+1, -1, +1, 0, 0, -1]
+
+        model = SingleStreamMonotonicTabM(
+            mono_signs=mono_signs, x_train_ref=x_tr, n_bins=4, k=8, d_block=20, n_blocks=2, dropout=0.1
+        )
+        out = model(x_te)
+        self.assertEqual(tuple(out.shape), (32, 8))
+        out.mean().backward()
+        m = rmb.evaluate_classifier(model, x_te, y_te_np, mono_signs, n_perturb=300)
+        self.assertEqual(m["pair_viol_pct"], 0.0)
+        self.assertEqual(m["grad_viol_pct"], 0.0)
+
+    def test_evaluate_classifier_matches_sklearn_ap_with_ties(self) -> None:
+        from sklearn.metrics import average_precision_score
+
+        class ConstantModel(torch.nn.Module):
+            def forward(self, x: torch.Tensor) -> torch.Tensor:
+                return x[:, :2] * 0.0
+
+        x_te = torch.randn(20, 4)
+        y_te_np = np.array([1, 0, 1, 0, 0, 1, 0, 0, 0, 0] * 2, dtype=np.int64)
+        m = rmb.evaluate_classifier(ConstantModel(), x_te, y_te_np, [+1, 0, 0, 0], n_perturb=50)
+        expected_ap = float(average_precision_score(y_te_np, np.full(20, 0.5)))
+        self.assertAlmostEqual(m["pr_auc"], expected_ap, places=6)
+
 
 class TestSplitAndEarlyStopping(unittest.TestCase):
     def test_stratified_64_16_20_split_and_no_leakage(self) -> None:

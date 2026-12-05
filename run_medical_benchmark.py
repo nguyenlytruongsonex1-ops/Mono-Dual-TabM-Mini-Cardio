@@ -16,44 +16,10 @@ import numpy as np
 import torch
 import torch.nn as nn
 import torch.nn.functional as F
+from sklearn.metrics import average_precision_score, roc_auc_score
 from torch.utils.data import DataLoader, TensorDataset
 
 DATA_DIR = os.path.join(os.path.dirname(os.path.abspath(__file__)), "data")
-
-
-# --------------------------- Metrics (pure NumPy) ---------------------------
-
-def roc_auc_score_np(y_true: np.ndarray, y_score: np.ndarray) -> float:
-    order = np.argsort(y_score, kind="mergesort")
-    y_sorted = y_true[order]
-    n_pos = np.sum(y_sorted == 1)
-    n_neg = len(y_sorted) - n_pos
-    if n_pos == 0 or n_neg == 0:
-        return float("nan")
-    # Average ranks for ties
-    scores_sorted = y_score[order]
-    ranks = np.empty(len(scores_sorted), dtype=np.float64)
-    i = 0
-    while i < len(scores_sorted):
-        j = i
-        while j + 1 < len(scores_sorted) and scores_sorted[j + 1] == scores_sorted[i]:
-            j += 1
-        avg_rank = 0.5 * (i + j) + 1.0
-        ranks[i : j + 1] = avg_rank
-        i = j + 1
-    sum_pos_ranks = np.sum(ranks[y_sorted == 1])
-    return float((sum_pos_ranks - n_pos * (n_pos + 1) / 2.0) / (n_pos * n_neg))
-
-
-def pr_auc_score_np(y_true: np.ndarray, y_score: np.ndarray) -> float:
-    order = np.argsort(-y_score, kind="mergesort")
-    y_sorted = y_true[order]
-    n_pos = np.sum(y_sorted == 1)
-    if n_pos == 0:
-        return float("nan")
-    tp = np.cumsum(y_sorted == 1)
-    precision = tp / (np.arange(len(y_sorted)) + 1.0)
-    return float(np.sum(precision[y_sorted == 1]) / n_pos)
 
 
 def stratified_split(
@@ -270,8 +236,8 @@ def evaluate_classifier(
     probs = probs_k.mean(dim=1).numpy()
     diversity = probs_k.std(dim=1).mean().item() if probs_k.shape[1] > 1 else float("nan")
 
-    roc_auc = roc_auc_score_np(y_test_np, probs)
-    pr_auc = pr_auc_score_np(y_test_np, probs)
+    roc_auc = float(roc_auc_score(y_test_np, probs))
+    pr_auc = float(average_precision_score(y_test_np, probs))
     brier = float(np.mean((probs - y_test_np) ** 2))
 
     # 1. Pairwise perturbation test on real test samples
